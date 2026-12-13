@@ -33,12 +33,27 @@ jobs:
           SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
         run: bash proyecto.sh
 
+      - name: Preparar firma del APK
+        env:
+          KEYSTORE_PASSPHRASE: ${{ secrets.KEYSTORE_PASSPHRASE }}
+        run: |
+          if [ -f dlj-release.jks.gpg ] && [ -n "$KEYSTORE_PASSPHRASE" ]; then
+            gpg --batch --yes --pinentry-mode loopback --passphrase "$KEYSTORE_PASSPHRASE" \
+              -o android/app/dlj-release.jks -d dlj-release.jks.gpg
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=dlj\nstoreFile=dlj-release.jks\n' \
+              "$KEYSTORE_PASSPHRASE" "$KEYSTORE_PASSPHRASE" > android/key.properties
+            echo 'APK firmado con tu clave propia.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'AVISO: sin clave propia; el APK se firma con una clave de pruebas.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Dependencias
         run: flutter pub get
 
       - name: Analizar código
         run: |
           flutter analyze --no-fatal-infos --no-fatal-warnings > analyze.txt 2>&1 || true
+          # Los errores de código salen como avisos rojos en la página de la ejecución
           grep -E "^\s*error " analyze.txt | head -10 | while IFS= read -r l; do echo "::error::$l"; done || true
           { echo '### Errores de código'; grep -E "^\s*error " analyze.txt | head -40 || echo 'Sin errores'; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -49,6 +64,11 @@ jobs:
             grep -E "Error:|error:|What went wrong" -A4 build.log | head -10 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           }
+
+      - name: Huella de la firma
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          { echo '### Firma del APK'; "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep -E 'certificate (DN|SHA-256)' | head -4; } >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Subir APK
         uses: actions/upload-artifact@v4
