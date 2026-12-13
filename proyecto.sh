@@ -76,6 +76,9 @@ Product productFromRow(Map<String, dynamic> m) => Product(
       publicationStatus: _s(m['publication_status']).isEmpty ? 'approved' : _s(m['publication_status']),
       rejectionNote: _s(m['rejection_note']),
       commissionRate: _d(m['commission_rate']),
+      apkSha256: _s(m['apk_sha256']),
+      scanStatus: _s(m['scan_status']).isEmpty ? 'pending' : _s(m['scan_status']),
+      scanNotes: _s(m['scan_notes']),
     );
 
 OrderRecord orderFromRow(Map<String, dynamic> m, {String token = ''}) {
@@ -215,6 +218,7 @@ class Api {
       trxPerUsdt: _d(m['trx_per_usdt']),
       btcAddress: _s(m['btc_address']),
       btcUsdtPrice: _d(m['btc_usdt_price']),
+      cardPayUrl: _s(m['card_pay_url']),
     );
   }
 
@@ -413,6 +417,10 @@ class Api {
   Future<void> adminSuspendSeller(String userId, bool suspend) =>
       _rpc('dlj_admin_suspend_seller', {'p_user': userId, 'p_suspend': suspend});
 
+  Future<void> adminRecordScan(String productId, String sha, String status, String notes) =>
+      _rpc('dlj_admin_record_scan',
+          {'p_product': productId, 'p_sha256': sha, 'p_status': status, 'p_notes': notes});
+
   Future<void> adminReviewProduct(String productId, String decision, String note) =>
       _rpc('dlj_admin_review_product',
           {'p_product_id': productId, 'p_decision': decision, 'p_note': note});
@@ -484,6 +492,7 @@ class Api {
           'trx_per_usdt': c.trxPerUsdt,
           'btc_address': c.btcAddress,
           'btc_usdt_price': c.btcUsdtPrice,
+          'card_pay_url': c.cardPayUrl,
         }
       });
 
@@ -700,6 +709,9 @@ class Product {
   final String publicationStatus; // pending | approved | rejected | suspended
   final String rejectionNote;
   final double commissionRate;
+  final String apkSha256; // huella SHA-256 del APK revisado
+  final String scanStatus; // pending | clean | flagged
+  final String scanNotes;
 
   const Product({
     required this.id,
@@ -722,6 +734,9 @@ class Product {
     this.publicationStatus = 'approved',
     this.rejectionNote = '',
     this.commissionRate = 0,
+    this.apkSha256 = '',
+    this.scanStatus = 'pending',
+    this.scanNotes = '',
   });
 
   double priceIn(Cur c) => switch (c) {
@@ -751,6 +766,9 @@ class Product {
         'publicationStatus': publicationStatus,
         'rejectionNote': rejectionNote,
         'commissionRate': commissionRate,
+        'apkSha256': apkSha256,
+        'scanStatus': scanStatus,
+        'scanNotes': scanNotes,
       };
 
   factory Product.fromJson(Map<String, dynamic> j) => Product(
@@ -777,6 +795,9 @@ class Product {
         publicationStatus: (j['publicationStatus'] as String?) ?? 'approved',
         rejectionNote: (j['rejectionNote'] as String?) ?? '',
         commissionRate: (j['commissionRate'] as num?)?.toDouble() ?? 0,
+        apkSha256: (j['apkSha256'] as String?) ?? '',
+        scanStatus: (j['scanStatus'] as String?) ?? 'pending',
+        scanNotes: (j['scanNotes'] as String?) ?? '',
       );
 }
 
@@ -797,6 +818,7 @@ class StoreConfig {
   double trxPerUsdt; // 0 = TRX desactivado
   String btcAddress;
   double btcUsdtPrice; // USDT por 1 BTC; 0 = Bitcoin desactivado
+  String cardPayUrl; // enlace https de pago con tarjeta (proveedor externo)
   String pinHash;
   String pinSalt;
 
@@ -809,6 +831,7 @@ class StoreConfig {
     this.trxPerUsdt = 0,
     this.btcAddress = '',
     this.btcUsdtPrice = 0,
+    this.cardPayUrl = '',
     this.pinHash = '',
     this.pinSalt = '',
   });
@@ -818,6 +841,7 @@ class StoreConfig {
   bool get hasTron => tronAddress.trim().isNotEmpty;
   bool get hasTrx => hasTron && trxPerUsdt > 0;
   bool get hasBtc => btcAddress.trim().isNotEmpty && btcUsdtPrice > 0;
+  bool get hasCard => cardPayUrl.trim().toLowerCase().startsWith('https://');
   bool get hasWhatsapp => whatsapp.trim().isNotEmpty;
 
   Map<String, dynamic> toJson() => {
@@ -829,6 +853,7 @@ class StoreConfig {
         'trxPerUsdt': trxPerUsdt,
         'btcAddress': btcAddress,
         'btcUsdtPrice': btcUsdtPrice,
+        'cardPayUrl': cardPayUrl,
         'pinHash': pinHash,
         'pinSalt': pinSalt,
       };
@@ -842,6 +867,7 @@ class StoreConfig {
         trxPerUsdt: (j['trxPerUsdt'] as num?)?.toDouble() ?? 0,
         btcAddress: (j['btcAddress'] as String?) ?? '',
         btcUsdtPrice: (j['btcUsdtPrice'] as num?)?.toDouble() ?? 0,
+        cardPayUrl: (j['cardPayUrl'] as String?) ?? '',
         pinHash: (j['pinHash'] as String?) ?? '',
         pinSalt: (j['pinSalt'] as String?) ?? '',
       );
@@ -877,7 +903,7 @@ class CustomerProfile {
 
 // ───────────────────────── Pedidos ─────────────────────────
 
-enum PayMethod { transfermovilCup, transfermovilMlc, usdtTrc20, trx, btc }
+enum PayMethod { transfermovilCup, transfermovilMlc, usdtTrc20, trx, btc, card }
 
 extension PayMethodX on PayMethod {
   String get label => switch (this) {
@@ -886,6 +912,7 @@ extension PayMethodX on PayMethod {
         PayMethod.usdtTrc20 => 'USDT · TRC20',
         PayMethod.trx => 'TRX · TRON',
         PayMethod.btc => 'Bitcoin · BTC',
+        PayMethod.card => 'Tarjeta Visa / Mastercard',
       };
 
   String get currencyCode => switch (this) {
@@ -894,7 +921,16 @@ extension PayMethodX on PayMethod {
         PayMethod.usdtTrc20 => 'USDT',
         PayMethod.trx => 'TRX',
         PayMethod.btc => 'BTC',
+        PayMethod.card => 'USD',
       };
+
+  bool get isTransfermovil =>
+      this == PayMethod.transfermovilCup || this == PayMethod.transfermovilMlc;
+
+  /// Cómo se llama el dato que escribe el cliente como prueba de pago.
+  String get referenceLabel => isCrypto
+      ? 'TXID'
+      : (this == PayMethod.card ? 'Nº de confirmación' : 'Nº de transacción');
 
   bool get isCrypto =>
       this == PayMethod.usdtTrc20 || this == PayMethod.trx || this == PayMethod.btc;
@@ -1466,6 +1502,7 @@ import '../state/app_store.dart';
 import '../theme/app_theme.dart';
 import '../utils/helpers.dart';
 import '../widgets/common.dart';
+import 'payment_card_page.dart';
 import 'payment_crypto_page.dart';
 import 'payment_transfermovil_page.dart';
 
@@ -1512,6 +1549,7 @@ class _CheckoutPageState extends State<CheckoutPage> {
         PayMethod.usdtTrc20 => s.cfg.hasTron,
         PayMethod.trx => s.cfg.hasTrx,
         PayMethod.btc => s.cfg.hasBtc,
+        PayMethod.card => s.cfg.hasCard,
       };
 
   void _continue(AppStore store) {
@@ -1525,9 +1563,11 @@ class _CheckoutPageState extends State<CheckoutPage> {
       phone: phone.text,
       address: store.cartHasPhysical ? address.text : '',
     );
-    final page = method!.isCrypto
-        ? PaymentCryptoPage(method: method!, data: data)
-        : PaymentTransfermovilPage(method: method!, data: data);
+    final Widget page = method == PayMethod.card
+        ? PaymentCardPage(data: data)
+        : (method!.isCrypto
+            ? PaymentCryptoPage(method: method!, data: data)
+            : PaymentTransfermovilPage(method: method!, data: data));
     Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
   }
 
@@ -1573,7 +1613,8 @@ class _CheckoutPageState extends State<CheckoutPage> {
             const SizedBox(height: 12),
             for (final m in PayMethod.values) ...[
               if ((m != PayMethod.trx || store.cfg.hasTrx) &&
-                  (m != PayMethod.btc || store.cfg.hasBtc))
+                  (m != PayMethod.btc || store.cfg.hasBtc) &&
+                  (m != PayMethod.card || store.cfg.hasCard))
                 _MethodTile(
                   method: m,
                   amount: store.amountFor(m),
@@ -1663,7 +1704,9 @@ class _MethodTile extends StatelessWidget {
             ? (method == PayMethod.btc
                 ? 'Red Bitcoin · confirmación en blockchain'
                 : 'Red TRON · confirmación en blockchain')
-            : 'Transferencia desde Transfermóvil';
+            : (method == PayMethod.card
+                ? 'Visa o Mastercard · página de pago segura'
+                : 'Transferencia desde Transfermóvil');
     final decimals = method.decimals;
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -3314,6 +3357,10 @@ class _AdminMarketTabState extends State<AdminMarketTab> {
                         label: const Text('Abrir enlace'),
                       ),
                     ],
+                    if (p.isDigital && p.sellerId.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      _ScanBox(product: p, store: store),
+                    ],
                     const SizedBox(height: 10),
                     Row(
                       children: [
@@ -3337,8 +3384,12 @@ class _AdminMarketTabState extends State<AdminMarketTab> {
                           child: FilledButton(
                             style: FilledButton.styleFrom(
                                 backgroundColor: Palette.ok, minimumSize: const Size.fromHeight(46)),
-                            onPressed: () => _run(context, () => store.reviewProduct(p.id, 'approved', ''),
-                                ok: 'Producto publicado'),
+                            onPressed: (p.isDigital &&
+                                    p.sellerId.isNotEmpty &&
+                                    !(p.scanStatus == 'clean' && p.apkSha256.length == 64))
+                                ? null
+                                : () => _run(context, () => store.reviewProduct(p.id, 'approved', ''),
+                                    ok: 'Producto publicado'),
                             child: const Text('Aprobar y publicar'),
                           ),
                         ),
@@ -3442,6 +3493,148 @@ class _AdminMarketTabState extends State<AdminMarketTab> {
     );
   }
 }
+
+/// Estado del escaneo del APK de un vendedor y acciones del administrador.
+class _ScanBox extends StatelessWidget {
+  final Product product;
+  final AppStore store;
+  const _ScanBox({required this.product, required this.store});
+
+  @override
+  Widget build(BuildContext context) {
+    final p = product;
+    final clean = p.scanStatus == 'clean' && p.apkSha256.length == 64;
+    final flagged = p.scanStatus == 'flagged';
+    final color = clean ? Palette.ok : (flagged ? Palette.danger : Palette.warn);
+    final label = clean
+        ? 'APK escaneado y limpio'
+        : (flagged ? 'APK marcado como peligroso' : 'APK pendiente de escaneo');
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.08),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withOpacity(0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(clean ? Icons.verified_user_rounded : Icons.bug_report_rounded, color: color, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(label, style: TextStyle(color: color, fontWeight: FontWeight.w800)),
+              ),
+            ],
+          ),
+          if (p.apkSha256.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            CopyRow(label: 'SHA-256', value: p.apkSha256, display: shortHash(p.apkSha256)),
+          ],
+          if (p.scanNotes.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(p.scanNotes, style: const TextStyle(fontSize: 12.5, height: 1.35)),
+          ],
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () => openUrl('https://www.virustotal.com/gui/home/upload'),
+                  icon: const Icon(Icons.shield_rounded, size: 17),
+                  label: const Text('VirusTotal'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(46)),
+                  onPressed: () => _recordScan(context, store, p),
+                  icon: const Icon(Icons.fact_check_rounded, size: 17),
+                  label: const Text('Registrar'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Descarga el APK, súbelo a VirusTotal, anota su SHA-256 y registra el resultado. '
+            'Sin un escaneo limpio no se puede aprobar.',
+            style: TextStyle(fontSize: 11.5, color: Palette.muted, height: 1.35),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+Future<void> _recordScan(BuildContext context, AppStore store, Product p) async {
+  final sha = TextEditingController(text: p.apkSha256);
+  final notes = TextEditingController(text: p.scanNotes);
+  var status = p.scanStatus == 'flagged' ? 'flagged' : 'clean';
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setD) => AlertDialog(
+        title: const Text('Registrar escaneo del APK'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: sha,
+                maxLines: 2,
+                decoration: fieldDec('SHA-256 del archivo (64 caracteres)'),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Limpio'),
+                    selected: status == 'clean',
+                    onSelected: (_) => setD(() => status = 'clean'),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Peligroso'),
+                    selected: status == 'flagged',
+                    onSelected: (_) => setD(() => status = 'flagged'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: notes,
+                maxLines: 3,
+                decoration: fieldDec('Notas (detecciones, permisos raros…)'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancelar')),
+          FilledButton(
+            style: FilledButton.styleFrom(minimumSize: const Size(120, 44)),
+            onPressed: () async {
+              try {
+                await store.recordScan(p.id, sha.text, status, notes.text);
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (context.mounted) {
+                  toast(context,
+                      status == 'clean' ? 'Escaneo registrado' : 'APK marcado como peligroso y rechazado');
+                }
+              } on ApiException catch (e) {
+                if (ctx.mounted) toast(ctx, e.message);
+              }
+            },
+            child: const Text('Guardar'),
+          ),
+        ],
+      ),
+    ),
+  );
+}
 DLJ_EOF_8
 cat > 'lib/screens/order_success_page.dart' <<'DLJ_EOF_9'
 import 'package:flutter/material.dart';
@@ -3456,7 +3649,7 @@ import '../widgets/common.dart';
 String orderMessage(OrderRecord o) {
   final items = o.lines.map((l) => '• ${l.name} ×${l.qty}').join('\n');
   final amount = '${moneyPlain(o.amount, o.method.decimals)} ${o.method.currencyCode}';
-  final refLabel = o.method.isCrypto ? 'TXID' : 'Nº transacción';
+  final refLabel = o.method.referenceLabel;
   return 'Hola, acabo de pagar mi pedido ${o.code}.\n\n$items\n\n'
       'Método: ${o.method.label}\nMonto: $amount\n$refLabel: ${o.reference}\n'
       'Nombre: ${o.customerName}\nTeléfono: ${o.phone}'
@@ -3525,7 +3718,7 @@ class OrderSuccessPage extends StatelessWidget {
                   const SizedBox(height: 14),
                   CopyRow(label: 'Código de pedido', value: order.code),
                   const SizedBox(height: 10),
-                  CopyRow(label: order.method.isCrypto ? 'TXID' : 'Nº de transacción', value: order.reference),
+                  CopyRow(label: order.method.referenceLabel, value: order.reference),
                 ],
               ),
             ),
@@ -3559,7 +3752,211 @@ class OrderSuccessPage extends StatelessWidget {
   }
 }
 DLJ_EOF_9
-cat > 'lib/screens/payment_crypto_page.dart' <<'DLJ_EOF_10'
+cat > 'lib/screens/payment_card_page.dart' <<'DLJ_EOF_10'
+import 'package:flutter/material.dart';
+
+import '../data/api.dart';
+import '../models/models.dart';
+import '../state/app_store.dart';
+import '../theme/app_theme.dart';
+import '../utils/helpers.dart';
+import '../widgets/common.dart';
+import 'checkout_page.dart';
+import 'order_success_page.dart';
+
+/// Pago con tarjeta Visa / Mastercard en la página segura del proveedor de pagos.
+/// La app nunca ve ni guarda datos de tarjetas: solo recibe el número de confirmación.
+class PaymentCardPage extends StatefulWidget {
+  final CheckoutData data;
+  const PaymentCardPage({super.key, required this.data});
+  @override
+  State<PaymentCardPage> createState() => _PaymentCardPageState();
+}
+
+class _PaymentCardPageState extends State<PaymentCardPage> {
+  final _form = GlobalKey<FormState>();
+  final ref = TextEditingController();
+  bool opened = false;
+  bool busy = false;
+
+  @override
+  void dispose() {
+    ref.dispose();
+    super.dispose();
+  }
+
+  String _host(String url) {
+    final m = RegExp(r'^https://([^/:?#]+)').firstMatch(url.trim());
+    return m?.group(1) ?? url;
+  }
+
+  Future<void> _openPay(String url) async {
+    final ok = await openUrl(url);
+    if (!mounted) return;
+    if (ok) {
+      setState(() => opened = true);
+    } else {
+      toast(context, 'No se pudo abrir la página de pago');
+    }
+  }
+
+  Future<void> _submit(AppStore store) async {
+    if (!_form.currentState!.validate()) return;
+    setState(() => busy = true);
+    try {
+      final order = await store.createOrder(
+        method: PayMethod.card,
+        reference: ref.text,
+        name: widget.data.name,
+        phone: widget.data.phone,
+        address: widget.data.address,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => OrderSuccessPage(order: order)),
+        (r) => r.isFirst,
+      );
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() => busy = false);
+      toast(context, e.message);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = AppScope.of(context);
+    final url = store.cfg.cardPayUrl.trim();
+    final amount = store.amountFor(PayMethod.card);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Pago con tarjeta')),
+      body: Form(
+        key: _form,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 30),
+          children: [
+            Container(
+              padding: const EdgeInsets.all(22),
+              decoration: BoxDecoration(
+                gradient: Palette.hero,
+                borderRadius: BorderRadius.circular(26),
+                boxShadow: softShadow(0.25),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Pill('Visa · Mastercard', icon: Icons.credit_card_rounded, color: Palette.gold),
+                  const SizedBox(height: 16),
+                  const Text('Total a pagar',
+                      style: TextStyle(color: Colors.white60, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 4),
+                  Text('${amount.toStringAsFixed(2)} USD',
+                      style: const TextStyle(
+                          color: Colors.white, fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: -0.8)),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFEAF7EF),
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.lock_rounded, color: Palette.ok, size: 20),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Pagas en la página segura de tu proveedor de pagos. Esta app nunca recibe ni '
+                      'guarda los datos de tu tarjeta.',
+                      style: TextStyle(height: 1.35, fontSize: 13.5, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 22),
+            const Text('Cómo pagar', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 12),
+            const _Step(n: 1, text: 'Pulsa «Pagar con tarjeta» y completa el pago por el monto exacto.'),
+            const _Step(n: 2, text: 'Copia el número de confirmación o recibo que te muestre.'),
+            const _Step(n: 3, text: 'Pégalo aquí abajo y confirma. Verificaremos tu pago.'),
+            const SizedBox(height: 16),
+            CoralButton(
+              label: 'Pagar con tarjeta',
+              icon: Icons.open_in_new_rounded,
+              onPressed: () => _openPay(url),
+            ),
+            const SizedBox(height: 8),
+            Text('Se abrirá: ${_host(url)}',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Palette.muted, fontSize: 12.5)),
+            const SizedBox(height: 22),
+            TextFormField(
+              controller: ref,
+              decoration: fieldDec('Nº de confirmación del pago',
+                  hint: 'Ej. pi_3Nx… o 8F2A91C4', icon: Icons.tag_rounded),
+              validator: (v) => RegExp(r'^[A-Za-z0-9_.:#-]{6,60}$').hasMatch((v ?? '').trim())
+                  ? null
+                  : 'Escribe el número de confirmación (6 a 60 letras o números)',
+            ),
+            if (!opened)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text('Primero completa el pago en la página segura.',
+                    style: TextStyle(color: Palette.muted, fontSize: 12.5)),
+              ),
+            const SizedBox(height: 18),
+            CoralButton(
+              label: busy ? 'Enviando…' : 'Ya pagué · Enviar a verificación',
+              icon: Icons.verified_user_rounded,
+              onPressed: busy ? null : () => _submit(store),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Step extends StatelessWidget {
+  final int n;
+  final String text;
+  const _Step({required this.n, required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 26,
+            height: 26,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(color: Palette.coral.withOpacity(0.15), shape: BoxShape.circle),
+            child: Text('$n',
+                style: const TextStyle(color: Palette.coralDeep, fontWeight: FontWeight.w800, fontSize: 13)),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 3),
+              child: Text(text, style: const TextStyle(height: 1.35, fontSize: 14.5)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+DLJ_EOF_10
+cat > 'lib/screens/payment_crypto_page.dart' <<'DLJ_EOF_11'
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -3760,6 +4157,8 @@ class _PaymentCryptoPageState extends State<PaymentCryptoPage> {
               ),
             ),
             const SizedBox(height: 18),
+            const _CardTip(),
+            const SizedBox(height: 18),
             if (!isBtc) ...[
               _WalletBox(store: store, onChanged: () => setState(() {})),
               const SizedBox(height: 18),
@@ -3860,8 +4259,40 @@ class _WalletBox extends StatelessWidget {
     );
   }
 }
-DLJ_EOF_10
-cat > 'lib/screens/payment_transfermovil_page.dart' <<'DLJ_EOF_11'
+
+/// Ayuda para compradores que solo tienen tarjeta Visa o Mastercard.
+class _CardTip extends StatelessWidget {
+  const _CardTip();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Palette.navy.withOpacity(0.05),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Palette.line),
+      ),
+      child: const Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.credit_card_rounded, color: Palette.navy),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '¿Solo tienes tarjeta Visa o Mastercard? Compra la criptomoneda con tu tarjeta '
+              'en un servicio autorizado de tu país y envíala a la dirección de arriba, '
+              'por la misma red indicada. Nunca escribas el número de tu tarjeta en esta tienda.',
+              style: TextStyle(height: 1.4, fontSize: 13),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+DLJ_EOF_11
+cat > 'lib/screens/payment_transfermovil_page.dart' <<'DLJ_EOF_12'
 import 'package:flutter/material.dart';
 
 import '../data/api.dart';
@@ -4133,8 +4564,8 @@ class _Step extends StatelessWidget {
     );
   }
 }
-DLJ_EOF_11
-cat > 'lib/screens/product_page.dart' <<'DLJ_EOF_12'
+DLJ_EOF_12
+cat > 'lib/screens/product_page.dart' <<'DLJ_EOF_13'
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
@@ -4272,6 +4703,20 @@ class ProductPage extends StatelessWidget {
                       title: 'Pago verificado',
                       text: 'Cada pago se comprueba manualmente antes de entregar tu compra.',
                     ),
+                    if (p.isDigital &&
+                        p.sellerId.isNotEmpty &&
+                        p.scanStatus == 'clean' &&
+                        p.apkSha256.length == 64) ...[
+                      const SizedBox(height: 10),
+                      const _InfoTile(
+                        icon: Icons.verified_user_rounded,
+                        title: 'APK revisado por D.L.J',
+                        text:
+                            'Se escaneó el archivo antes de publicarlo. Puedes comprobar que el archivo que descargues coincide con esta huella.',
+                      ),
+                      const SizedBox(height: 10),
+                      CopyRow(label: 'SHA-256 del APK', value: p.apkSha256, display: shortHash(p.apkSha256)),
+                    ],
                   ],
                 ),
               ),
@@ -4345,8 +4790,8 @@ class _InfoTile extends StatelessWidget {
     );
   }
 }
-DLJ_EOF_12
-cat > 'lib/screens/purchases_page.dart' <<'DLJ_EOF_13'
+DLJ_EOF_13
+cat > 'lib/screens/purchases_page.dart' <<'DLJ_EOF_14'
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
@@ -4592,8 +5037,8 @@ class _Downloads extends StatelessWidget {
     );
   }
 }
-DLJ_EOF_13
-cat > 'lib/screens/seller_pages.dart' <<'DLJ_EOF_14'
+DLJ_EOF_14
+cat > 'lib/screens/seller_pages.dart' <<'DLJ_EOF_15'
 import 'dart:async';
 import 'dart:io';
 
@@ -5117,7 +5562,7 @@ class _SellerOrderCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 12),
-          CopyRow(label: o.method.isCrypto ? 'TXID' : 'Nº de transacción', value: o.reference),
+          CopyRow(label: o.method.referenceLabel, value: o.reference),
           if (o.method.isCrypto) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(
@@ -5153,7 +5598,7 @@ class _SellerOrderCard extends StatelessWidget {
                   style: const TextStyle(color: Palette.muted, fontSize: 13)),
             ),
           const SizedBox(height: 14),
-          if (o.status == OrderStatus.pending && !o.method.isCrypto)
+          if (o.status == OrderStatus.pending && o.method.isTransfermovil)
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: OutlinedButton.icon(
@@ -5628,6 +6073,7 @@ class _SettingsTabState extends State<_SettingsTab> {
   final trx = TextEditingController();
   final btc = TextEditingController();
   final btcPrice = TextEditingController();
+  final cardUrl = TextEditingController();
   bool _init = false;
 
   @override
@@ -5644,11 +6090,12 @@ class _SettingsTabState extends State<_SettingsTab> {
     trx.text = c.trxPerUsdt > 0 ? c.trxPerUsdt.toString() : '';
     btc.text = c.btcAddress;
     btcPrice.text = c.btcUsdtPrice > 0 ? c.btcUsdtPrice.toString() : '';
+    cardUrl.text = c.cardPayUrl;
   }
 
   @override
   void dispose() {
-    for (final c in [business, whatsapp, cup, mlc, tron, trx, btc, btcPrice]) {
+    for (final c in [business, whatsapp, cup, mlc, tron, trx, btc, btcPrice, cardUrl]) {
       c.dispose();
     }
     super.dispose();
@@ -5671,6 +6118,7 @@ class _SettingsTabState extends State<_SettingsTab> {
     c.trxPerUsdt = double.tryParse(trx.text.trim().replaceAll(',', '.')) ?? 0;
     c.btcAddress = btc.text.trim();
     c.btcUsdtPrice = double.tryParse(btcPrice.text.trim().replaceAll(',', '.')) ?? 0;
+    c.cardPayUrl = cardUrl.text.trim();
     try {
       if (store.remote) {
         await store.adminSaveSettings();
@@ -5851,6 +6299,25 @@ class _SettingsTabState extends State<_SettingsTab> {
             icon: const Icon(Icons.refresh_rounded, size: 18),
             label: const Text('Usar el precio actual de Bitcoin'),
           ),
+          const SizedBox(height: 24),
+          const Text('Tarjeta Visa / Mastercard', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 4),
+          const Text(
+            'Pega el enlace de pago que creaste en tu proveedor (un «enlace de pago» o «checkout»). '
+            'El cliente paga allí, en una página segura: esta app nunca recibe ni guarda datos de tarjetas. '
+            'Déjalo vacío para no aceptar tarjetas.',
+            style: TextStyle(color: Palette.muted, fontSize: 12.5, height: 1.4),
+          ),
+          const SizedBox(height: 10),
+          TextFormField(
+            controller: cardUrl,
+            keyboardType: TextInputType.url,
+            decoration: fieldDec('Enlace de pago (https://…)', icon: Icons.credit_card_rounded),
+            validator: (v) {
+              final t = (v ?? '').trim();
+              return t.isEmpty || isValidHttpsUrl(t) ? null : 'Debe ser un enlace https:// con dominio';
+            },
+          ),
           const SizedBox(height: 22),
           CoralButton(label: 'Guardar ajustes', icon: Icons.check_rounded, onPressed: () => _save(store)),
           if (!store.remote) ...[
@@ -5866,8 +6333,8 @@ class _SettingsTabState extends State<_SettingsTab> {
     );
   }
 }
-DLJ_EOF_14
-cat > 'lib/screens/shell.dart' <<'DLJ_EOF_15'
+DLJ_EOF_15
+cat > 'lib/screens/shell.dart' <<'DLJ_EOF_16'
 import 'package:flutter/material.dart';
 
 import '../state/app_store.dart';
@@ -5958,8 +6425,8 @@ class _MainShellState extends State<MainShell> {
     );
   }
 }
-DLJ_EOF_15
-cat > 'lib/screens/wallet_page.dart' <<'DLJ_EOF_16'
+DLJ_EOF_16
+cat > 'lib/screens/wallet_page.dart' <<'DLJ_EOF_17'
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -6098,8 +6565,8 @@ class _WalletPageState extends State<WalletPage> {
     );
   }
 }
-DLJ_EOF_16
-cat > 'lib/state/app_store.dart' <<'DLJ_EOF_17'
+DLJ_EOF_17
+cat > 'lib/state/app_store.dart' <<'DLJ_EOF_18'
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -6325,7 +6792,8 @@ class AppStore extends ChangeNotifier {
         ..tronAddress = s.tronAddress
         ..trxPerUsdt = s.trxPerUsdt
         ..btcAddress = s.btcAddress
-        ..btcUsdtPrice = s.btcUsdtPrice;
+        ..btcUsdtPrice = s.btcUsdtPrice
+        ..cardPayUrl = s.cardPayUrl;
       // Mantener el carrito alineado con el catálogo actual.
       final old = cart.map((c) => MapEntry(c.product.id, c.qty)).toList();
       cart.clear();
@@ -6481,6 +6949,12 @@ class AppStore extends ChangeNotifier {
     await refreshRemote();
   }
 
+  Future<void> recordScan(String productId, String sha, String status, String notes) async {
+    await api.adminRecordScan(productId, sha, status, notes);
+    await refreshSeller();
+    await refreshRemote();
+  }
+
   Future<void> reviewProduct(String productId, String decision, String note) async {
     await api.adminReviewProduct(productId, decision, note);
     await refreshSeller();
@@ -6629,6 +7103,7 @@ class AppStore extends ChangeNotifier {
         PayMethod.trx => cartTotal(Cur.usdt) * cfg.trxPerUsdt,
         PayMethod.btc =>
           cfg.btcUsdtPrice > 0 ? cartTotal(Cur.usdt) / cfg.btcUsdtPrice : 0,
+        PayMethod.card => cartTotal(Cur.usdt),
       };
 
   Future<OrderRecord> createOrder({
@@ -6789,8 +7264,8 @@ class AppScope extends InheritedNotifier<AppStore> {
     return scope!.notifier!;
   }
 }
-DLJ_EOF_17
-cat > 'lib/theme/app_theme.dart' <<'DLJ_EOF_18'
+DLJ_EOF_18
+cat > 'lib/theme/app_theme.dart' <<'DLJ_EOF_19'
 import 'package:flutter/material.dart';
 
 /// Paleta tomada del logo de HANDMADE D.L.J STORE: azul marino profundo,
@@ -6928,8 +7403,8 @@ ThemeData buildTheme() {
     dividerColor: Palette.line,
   );
 }
-DLJ_EOF_18
-cat > 'lib/utils/helpers.dart' <<'DLJ_EOF_19'
+DLJ_EOF_19
+cat > 'lib/utils/helpers.dart' <<'DLJ_EOF_20'
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
@@ -6962,6 +7437,9 @@ String formatCard(String raw) {
   }
   return buf.toString();
 }
+
+String shortHash(String h) =>
+    h.length <= 20 ? h : '${h.substring(0, 10)}…${h.substring(h.length - 10)}';
 
 String onlyDigits(String s) => s.replaceAll(RegExp(r'\D'), '');
 
@@ -7102,6 +7580,16 @@ bool isValidBtcAddress(String address) {
   return (reference: refOk, amount: amountOk);
 }
 
+/// Enlace https con dominio (sin IP ni «localhost»).
+bool isValidHttpsUrl(String s) {
+  final t = s.trim();
+  if (t.length > 600) return false;
+  final m = RegExp(r'^https://([a-zA-Z0-9.-]+)(:[0-9]+)?(/|$)').firstMatch(t);
+  if (m == null) return false;
+  final host = m.group(1)!.toLowerCase();
+  return host.contains('.') && !RegExp(r'^[0-9.]+$').hasMatch(host) && host != 'localhost';
+}
+
 bool isValidTxId(String s) => RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(s.trim());
 
 void toast(BuildContext context, String message) {
@@ -7123,8 +7611,8 @@ Future<bool> openUrl(String url) async {
     return false;
   }
 }
-DLJ_EOF_19
-cat > 'lib/widgets/common.dart' <<'DLJ_EOF_20'
+DLJ_EOF_20
+cat > 'lib/widgets/common.dart' <<'DLJ_EOF_21'
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -7520,12 +8008,12 @@ InputDecoration fieldDec(String label, {String? hint, IconData? icon}) => InputD
       hintText: hint,
       prefixIcon: icon == null ? null : Icon(icon, size: 20),
     );
-DLJ_EOF_20
-cat > 'pubspec.yaml' <<'DLJ_EOF_21'
+DLJ_EOF_21
+cat > 'pubspec.yaml' <<'DLJ_EOF_22'
 name: tienda_cuba
 description: HANDMADE D.L.J STORE - Tienda de apps, juegos, arte, pintura, escultura y artesanías con pagos Transfermóvil CUP/MLC y crypto TRC20
 publish_to: 'none'
-version: 3.0.0+5
+version: 3.1.0+6
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -7552,14 +8040,14 @@ flutter:
   uses-material-design: true
   assets:
     - assets/images/logo.png
-DLJ_EOF_21
-cat > 'analysis_options.yaml' <<'DLJ_EOF_22'
+DLJ_EOF_22
+cat > 'analysis_options.yaml' <<'DLJ_EOF_23'
 include: package:flutter_lints/flutter.yaml
 linter:
   rules:
     prefer_const_constructors: false
     avoid_print: false
-DLJ_EOF_22
+DLJ_EOF_23
 base64 -d > assets/images/logo.png <<'DLJ_B64'
 iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAEAAElEQVR4nNT9eaAtSVEnjn8iq865
 973XKzTduIwrgigugwt+AYURATdQwQUFBBEUF0ARRwcZFgERUUEYFdn3RRAEhG42QWZGRwV1VHRA
@@ -10757,5 +11245,42 @@ for d, size in {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 1
     logo.resize((size, size), Image.LANCZOS).save(folder + '/ic_launcher.png')
 print('Manifest e íconos listos')
 PY
+
+echo "▶ Preparando la firma del APK…"
+python3 - <<'PYSIGN'
+import re
+p = 'android/app/build.gradle'
+try:
+    s = open(p, encoding='utf-8').read()
+except FileNotFoundError:
+    print('AVISO: no se encontró build.gradle; el APK se firmará con la clave de depuración')
+    raise SystemExit(0)
+if 'key.properties' in s:
+    raise SystemExit(0)
+signing = """
+    signingConfigs {
+        release {
+            def kp = rootProject.file("key.properties")
+            if (kp.exists()) {
+                def props = new Properties()
+                props.load(new FileInputStream(kp))
+                keyAlias props["keyAlias"]
+                keyPassword props["keyPassword"]
+                storeFile file(props["storeFile"])
+                storePassword props["storePassword"]
+            }
+        }
+    }
+"""
+s2, n1 = re.subn(r'(\n[ \t]*)buildTypes\s*\{', lambda m: signing + m.group(1) + 'buildTypes {', s, count=1)
+s3, n2 = re.subn(r'signingConfig\s*=?\s*signingConfigs\.debug',
+                 'signingConfig = rootProject.file("key.properties").exists() ? signingConfigs.release : signingConfigs.debug',
+                 s2, count=1)
+if n1 and n2:
+    open(p, 'w', encoding='utf-8').write(s3)
+    print('Firma propia preparada (se usa solo si hay clave configurada)')
+else:
+    print('AVISO: no se pudo preparar la firma propia; el APK se firmará con la clave de depuración')
+PYSIGN
 
 echo "✔ Proyecto listo."
